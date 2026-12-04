@@ -1,26 +1,205 @@
-name: Bilibox Test
+name: Bilibox Smart QA
 on: [workflow_dispatch]
 
 jobs:
-  test:
+  qa-audit:
     runs-on: ubuntu-latest
     steps:
-      - name: Test Website
+      - name: 1. Setup Browser
         run: |
           npm init -y
           npm i playwright
           npx playwright install --with-deps chromium
-          node -e '
-            const { chromium } = require("playwright");
-            (async () => {
-              const browser = await chromium.launch();
-              const page = await browser.newPage();
-              const res = await page.goto("https://www.bilibox.ph", { waitUntil: "load", timeout: 60000 });
-              console.log("Status:", res.status());
-              console.log("Title:", await page.title());
-              const brokenImgs = await page.$$eval("img", imgs => imgs.filter(i => !i.complete || i.naturalWidth === 0).length);
-              console.log("Broken Images:", brokenImgs);
-              await browser.close();
-            })();
-          '
-          
+
+      - name: 2. Smart QA Report
+        run: |
+          cat << 'EOF' > qa.js
+          const { chromium } = require('playwright');
+
+          const SITE = 'https://www.bilibox.ph';
+          const IGNORE_HOSTS = ['google-analytics', 'googletagmanager', 'facebook', 'doubleclick', 'hotjar', 'clarity', 'tiktok', 'ads', 'gstatic', 'fonts.'];
+
+          const bugs = { critical: [], high: [], ux: [] };
+          const addBug = (type, msg) => {
+            if (!bugs[type].includes(msg)) bugs[type].push(msg);
+          };
+
+          async function humanScroll(page) {
+            await page.evaluate(async () => {
+              const total = Math.min(document.body.scrollHeight, 10000);
+              for (let y = 0; y <= total; y += 450) {
+                window.scrollTo(0, y);
+                await new Promise(r => setTimeout(r, 250));
+              }
+              window.scrollTo(0, 0);
+            });
+            await page.waitForTimeout(1500);
+          }
+
+          async function auditPage(browser, url, label, viewport) {
+            const context = await browser.newContext({
+              viewport,
+              userAgent: 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36'
+            });
+            const page = await context.newPage();
+
+            page.on('pageerror', err => {
+              addBug('critical', `[${label}] JS Crash: ${err.message.slice(0, 120)}`);
+            });
+
+            page.on('response', res => {
+              const status = res.status();
+              const resUrl = res.url();
+              if (status < 400) return;
+              if (IGNORE_HOSTS.some(h => resUrl.includes(h))) return;
+              if (status === 401 && /auth|me|profile|session|user/i.test(resUrl)) return;
+              const sev = status >= 500 ? 'critical' : 'high';
+              addBug(sev, `[${label}] Broken API/File (${status}): ${resUrl}`);
+            });
+
+            const start = Date.now();
+            let res;
+            try {
+              res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+              await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+            } catch (e) {
+              addBug('critical', `[${label}] Page load nahi hua / Timeout: ${url}`);
+              await context.close();
+              return null;
+            }
+
+            const loadSec = ((Date.now() - start) / 1000).toFixed(1);
+            if (!res || res.status() >= 400) {
+              addBug('critical', `[${label}] Page Error Status ${res ? res.status() : 'No Response'}: ${url}`);
+            }
+            if (loadSec > 7) {
+              addBug('ux', `[${label}] Page bahut slow khula (${loadSec}s)`);
+            }
+
+            await humanScroll(page);
+
+            // 1. Blank screen check
+            const textLen = await page.evaluate(() => document.body.innerText.trim().length);
+            if (textLen < 40) {
+              addBug('critical', `[${label}] Page khali (blank screen) dikh raha hai`);
+            }
+
+            // 2. Sirf dikhne wali broken images check
+            const brokenImgs = await page.$$eval('img', imgs =>
+              imgs.filter(img => {
+                const s = window.getComputedStyle(img);
+                const visible = s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) > 0 && (img.offsetParent !== null || s.position === 'fixed');
+                return visible && img.src && !img.src.startsWith('data:') && (!img.complete || img.naturalWidth === 0);
+              }).map(img => img.src)
+            );
+            const uniqueBroken = [...new Set(brokenImgs)];
+            if (uniqueBroken.length > 0) {
+              addBug('high', `[${label}] ${uniqueBroken.length} visible images toot gayi hain:\n      - ${uniqueBroken.slice(0, 8).join('\n      - ')}`);
+            }
+
+            // 3. Mobile screen sideways overflow check
+            if (viewport.width <= 450) {
+              const overflow = await page.evaluate(() => {
+                const diff = document.documentElement.scrollWidth - window.innerWidth;
+                if (diff <= 6) return null;
+                const culprits = [];
+                document.querySelectorAll('*').forEach(el => {
+                  const r = el.getBoundingClientRect();
+                  if (r.right > window.innerWidth + 6 && r.width > 0) {
+                    const cls = typeof el.className === 'string' && el.className.trim()
+                      ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.')
+                      : '';
+                    culprits.push(el.tagName.toLowerCase() + cls);
+                  }
+                });
+                return { diff: Math.round(diff), culprits: [...new Set(culprits)].slice(0, 3) };
+              });
+              if (overflow) {
+                addBug('ux', `[${label}] Mobile layout sideways kat raha hai (+${overflow.diff}px overflow) -> Element: ${overflow.culprits.join(', ')}`);
+              }
+            }
+
+            // Extra data return for homepage
+            const links = await page.$$eval('a[href]', as =>
+              [...new Set(as.map(a => a.href).filter(h => h.startsWith(location.origin) && !h.includes('#')))]
+            );
+            await context.close();
+            return { links, loadSec };
+          }
+
+          (async () => {
+            const browser = await chromium.launch();
+            console.log('==============================================');
+            console.log('   BILIBOX SMART HUMAN-LIKE QA REPORT');
+            console.log('==============================================\n');
+
+            // 1. Homepage Mobile & Desktop
+            const mobileHome = await auditPage(browser, SITE, 'Home-Mobile', { width: 390, height: 844 });
+            await auditPage(browser, SITE, 'Home-Desktop', { width: 1440, height: 900 });
+
+            // 2. Login Page Check (Form fields visible hain ya nahi)
+            await auditPage(browser, `${SITE}/login`, 'Login-Page', { width: 390, height: 844 });
+            const loginCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+            const loginPage = await loginCtx.newPage();
+            try {
+              await loginPage.goto(`${SITE}/login`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+              await loginPage.waitForTimeout(2000);
+              const inputs = await loginPage.locator('input:visible').count();
+              const btns = await loginPage.locator('button:visible').count();
+              if (inputs < 2 || btns < 1) {
+                addBug('critical', `[Login-Page] Login form ka input ya button gayab hai (Inputs: ${inputs}, Buttons: ${btns})`);
+              }
+            } catch {}
+            await loginCtx.close();
+
+            // 3. Vendor Join Page Check
+            await auditPage(browser, `${SITE}/join-us`, 'Vendor-Join', { width: 390, height: 844 });
+
+            // 4. Ek Real Product Page Khol Kar Check Karna
+            if (mobileHome && mobileHome.links.length > 0) {
+              const prodLink = mobileHome.links.find(l => /\/product|\/item|\/p\//i.test(l));
+              if (prodLink) {
+                await auditPage(browser, prodLink, 'Product-Page', { width: 390, height: 844 });
+              }
+
+              // 5. Top 15 Internal Links Dead (404/500) Check
+              const reqCtx = await browser.newContext();
+              for (const link of mobileHome.links.slice(0, 15)) {
+                try {
+                  const r = await reqCtx.request.get(link, { timeout: 15000 });
+                  if (r.status() >= 400) {
+                    addBug('high', `[Dead-Link] Page toot gaya (${r.status()}): ${link}`);
+                  }
+                } catch {
+                  addBug('high', `[Dead-Link] Page khul nahi raha (Timeout): ${link}`);
+                }
+              }
+              await reqCtx.close();
+            }
+
+            // Final Clean Report Print
+            const total = bugs.critical.length + bugs.high.length + bugs.ux.length;
+            if (total === 0) {
+              console.log('ALL CLEAR! User ko dikkat dene wala koi bada bug nahi mila.');
+            } else {
+              console.log(`TOTAL REAL BUGS FOUND: ${total}\n`);
+              if (bugs.critical.length) {
+                console.log('--- [CRITICAL - Turant Fix Karein] ---');
+                bugs.critical.forEach((b, i) => console.log(`${i + 1}. ${b}`));
+                console.log('');
+              }
+              if (bugs.high.length) {
+                console.log('--- [HIGH - Broken Images / Dead Links / API] ---');
+                bugs.high.forEach((b, i) => console.log(`${i + 1}. ${b}`));
+                console.log('');
+              }
+              if (bugs.ux.length) {
+                console.log('--- [UX - Mobile Layout / Speed Issues] ---');
+                bugs.ux.forEach((b, i) => console.log(`${i + 1}. ${b}`));
+              }
+            }
+            console.log('\n==============================================');
+            await browser.close();
+          })();
+          EOF
+          node qa.js
