@@ -1,4 +1,4 @@
-name: Bilibox Smart QA v3
+name: Bilibox Smart QA v4
 on: [workflow_dispatch]
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
             });
           }
 
-          async function checkPageHealth(page, label, isMobile = true) {
+          async function checkHealth(page, label, isMobile) {
             await page.evaluate(async () => {
               const max = Math.min(document.body.scrollHeight, 7000);
               for (let y = 0; y <= max; y += 600) {
@@ -47,7 +47,7 @@ jobs:
               }
               window.scrollTo(0, 0);
             });
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(1200);
 
             const info = await page.evaluate(() => {
               const txt = document.body.innerText.trim();
@@ -63,42 +63,52 @@ jobs:
             });
 
             if (info.len < 40 || info.is404) addBug('critical', `[${label}] Blank ya 404 Error screen dikh rahi hai: ${page.url()}`);
-            if (info.brokenImgs.length) addBug('high', `[${label}] ${info.brokenImgs.length} visible images toot gayi hain:\n      - ${info.brokenImgs.slice(0, 4).join('\n      - ')}`);
-            if (isMobile && info.overflow > 8) addBug('ux', `[${label}] Mobile layout sideways kat raha hai (+${info.overflow}px)`);
+            if (info.brokenImgs.length) addBug('high', `[${label}] ${info.brokenImgs.length} visible images tooti hui hain:\n      - ${info.brokenImgs.slice(0, 4).join('\n      - ')}`);
+            if (isMobile && info.overflow > 8) addBug('ux', `[${label}] Mobile screen sideways kat rahi hai (+${info.overflow}px)`);
             return info;
           }
 
           (async () => {
             const browser = await chromium.launch();
             console.log('==============================================');
-            console.log('   BILIBOX SMART QA REPORT (v3 - HUMAN FLOW)');
+            console.log('   BILIBOX SMART QA REPORT (v4 - FULL FLOW)');
             console.log('==============================================\n');
 
-            // 1. Desktop Speed & Health
-            const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: UA.desktop });
-            const dPage = await dCtx.newPage();
-            attachListeners(dPage, 'Home-Desktop');
-            const dStart = Date.now();
-            await dPage.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 40000 }).catch(() => {});
-            const dSec = ((Date.now() - dStart) / 1000).toFixed(1);
-            await dPage.waitForTimeout(1500);
-            await checkPageHealth(dPage, 'Home-Desktop', false);
-            await dCtx.close();
-
-            // 2. Mobile Main User Session
-            const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, userAgent: UA.mobile });
-            const page = await ctx.newPage();
-            attachListeners(page, 'User-Flow');
-
+            // 1. Mobile Health + Login + Vendor Join
+            const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, userAgent: UA.mobile });
+            const mPage = await mCtx.newPage();
+            attachListeners(mPage, 'Mobile');
             const mStart = Date.now();
-            await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 40000 });
+            await mPage.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 40000 });
             const mSec = ((Date.now() - mStart) / 1000).toFixed(1);
-            await page.waitForTimeout(2000);
-            await checkPageHealth(page, 'Home-Mobile', true);
-            summary.push(`Load Speed -> Mobile: ${mSec}s | Desktop: ${dSec}s`);
+            await mPage.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            await checkHealth(mPage, 'Home-Mobile', true);
             if (Number(mSec) > 6) addBug('ux', `[Home-Mobile] Page slow khula (${mSec}s)`);
 
-            // Bad URL slugs check
+            for (const p of [{ path: '/login', name: 'Login-Page' }, { path: '/join-us', name: 'Vendor-Join' }]) {
+              await mPage.goto(`${SITE}${p.path}`, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+              await mPage.waitForTimeout(2000);
+              await checkHealth(mPage, p.name, true);
+              const inputs = await mPage.locator('input:visible').count();
+              const btns = await mPage.locator('button:visible').count();
+              if (inputs === 0 || btns === 0) addBug('critical', `[${p.name}] Form input ya button gayab hai`);
+              summary.push(`${p.name} (Mobile) -> Inputs: ${inputs} | Buttons: ${btns}`);
+            }
+            await mCtx.close();
+
+            // 2. Desktop Full Human Shopping Flow
+            const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, userAgent: UA.desktop });
+            const page = await dCtx.newPage();
+            attachListeners(page, 'Desktop-Flow');
+
+            const dStart = Date.now();
+            await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 40000 });
+            const dSec = ((Date.now() - dStart) / 1000).toFixed(1);
+            await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            await checkHealth(page, 'Home-Desktop', false);
+            summary.unshift(`Load Speed -> Mobile: ${mSec}s | Desktop: ${dSec}s`);
+
+            // Collect all internal links
             const allLinks = await page.$$eval('a[href]', as =>
               [...new Set(as.map(a => a.href).filter(h => h.startsWith(location.origin) && !h.includes('#')))]
             );
@@ -107,77 +117,108 @@ jobs:
               addBug('ux', `[URL-Hygiene] ${badSlugs.length} links mein space (%20) ya apostrophe (') hai:\n      - ${badSlugs.slice(0, 4).join('\n      - ')}`);
             }
 
-            // 3. Real Category Click vs Page Reload Test
-            const catLink = page.locator('a[href*="/category/"]:visible').first();
-            if (await catLink.count()) {
-              const catHref = await catLink.getAttribute('href');
-              await catLink.click({ timeout: 8000 }).catch(() => {});
-              await page.waitForTimeout(2500);
-              const click404 = await page.evaluate(() => /\b404\b|not found/i.test(document.title + ' ' + document.body.innerText.slice(0, 250)));
-              const reloadRes = await page.reload({ waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => null);
-              await page.waitForTimeout(1500);
-              const reload404 = await page.evaluate(() => /\b404\b|not found/i.test(document.title + ' ' + document.body.innerText.slice(0, 250)));
-
-              if (click404) {
-                addBug('critical', `[Category-Click] Homepage se click karne par hi 404 aa raha hai: ${page.url()}`);
-              } else if (reload404 || (reloadRes && reloadRes.status() >= 400)) {
-                addBug('high', `[Category-Refresh] Click par khulta hai par direct link/refresh par 404 deta hai: ${page.url()}`);
+            // 3. Category Click + Direct 404 Verification
+            const catLinks = allLinks.filter(l => l.includes('/category'));
+            if (catLinks.length) {
+              const visCat = page.locator('a[href*="/category"]:visible').first();
+              let clickResult = 'Not visible on Home';
+              if (await visCat.count()) {
+                await visCat.click({ timeout: 6000 }).catch(() => {});
+                await page.waitForTimeout(2500);
+                const c404 = await page.evaluate(() => /\b404\b|not found/i.test(document.title + ' ' + document.body.innerText.slice(0, 250)));
+                clickResult = c404 ? '404 on Click' : 'Opened OK on Click';
+                if (c404) addBug('critical', `[Category-Click] Desktop par click karne par hi 404 aaya: ${page.url()}`);
               }
-              summary.push(`Category Tested (${catHref}) -> Click 404: ${click404 ? 'YES' : 'NO'} | Refresh 404: ${reload404 ? 'YES' : 'NO'}`);
-            } else {
-              summary.push('Category Test -> Homepage par koi visible /category/ link nahi mila');
+
+              // Direct check on category links
+              const deadCats = [];
+              for (const cl of catLinks.slice(0, 12)) {
+                try {
+                  const r = await dCtx.request.get(cl, { timeout: 10000 });
+                  if (r.status() >= 400) deadCats.push(`${cl} (${r.status()})`);
+                } catch {}
+              }
+              if (deadCats.length) {
+                const testUrl = catLinks.find(u => deadCats[0].startsWith(u));
+                await page.goto(testUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+                await page.waitForTimeout(2000);
+                const real404 = await page.evaluate(() => /\b404\b|not found/i.test(document.title + ' ' + document.body.innerText.slice(0, 250)));
+                addBug(real404 ? 'critical' : 'high', `[Category-404] ${deadCats.length} category links direct kholne par 404 de rahe hain:\n      - ${deadCats.slice(0, 5).join('\n      - ')}`);
+              }
+              summary.push(`Categories (${catLinks.length} found) -> ${clickResult} | Direct 404 Count: ${deadCats.length}`);
             }
 
-            // 4. Live Search Test
+            // Back to Home for Search & Product
             await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
-            await page.waitForTimeout(1500);
-            const searchBox = page.locator('input[type="search"]:visible, input[placeholder*="search" i]:visible').first();
+            await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+
+            // 4. Smart Search Test (Desktop)
+            let searchBox = page.locator('input[type="search"]:visible, input[placeholder*="search" i]:visible, input[name*="search" i]:visible').first();
+            if (await searchBox.count() === 0) {
+              const searchIcon = page.locator('button[aria-label*="search" i]:visible, [class*="search" i]:visible').first();
+              if (await searchIcon.count()) {
+                await searchIcon.click({ timeout: 4000 }).catch(() => {});
+                await page.waitForTimeout(1000);
+                searchBox = page.locator('input:visible').first();
+              }
+            }
             if (await searchBox.count()) {
-              await searchBox.fill('watch');
+              await searchBox.fill('bag');
               await searchBox.press('Enter');
               await page.waitForTimeout(3000);
-              const hasResults = await page.evaluate(() => /₱|PHP/i.test(document.body.innerText));
-              summary.push(`Search Test ("watch") -> URL: ${page.url()} | Products Found: ${hasResults ? 'YES' : 'NO'}`);
-              if (!hasResults) addBug('high', `[Search] "watch" search karne par koi product/price nahi dikha (${page.url()})`);
+              const hasPrice = await page.evaluate(() => /₱|PHP|\bP\s?\d/i.test(document.body.innerText));
+              summary.push(`Search ("bag") -> URL: ${page.url()} | Results Visible: ${hasPrice ? 'YES' : 'NO'}`);
+              if (!hasPrice) addBug('high', `[Search] "bag" search karne par koi product/price nahi dikha (${page.url()})`);
             } else {
-              summary.push('Search Test -> Visible search bar nahi mila');
+              summary.push('Search -> Desktop par bhi search box nahi mila');
             }
 
-            // 5. Smart Product Page + Add to Cart Test (Price card ya link dhoondh kar)
-            const prodCard = page.locator('a:visible').filter({ hasText: /₱|PHP/ }).first();
-            if (await prodCard.count()) {
-              await prodCard.click({ timeout: 8000 }).catch(() => {});
-              await page.waitForTimeout(3000);
-              const pUrl = page.url();
-              await checkPageHealth(page, 'Product-Page', true);
-              const cartBtn = page.locator('button:visible:has-text("Cart"), button:visible:has-text("Buy"), a:visible:has-text("Cart")').first();
+            // 5. Smart Product Page + Add to Cart Test
+            await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+
+            let prodOpened = false;
+            const prodHref = allLinks.find(l => /\/product|\/item|\/p\/|\/shop\/|\/detail/i.test(l) && !l.includes('/category'));
+            if (prodHref) {
+              await page.goto(prodHref, { waitUntil: 'domcontentloaded', timeout: 30000 });
+              prodOpened = true;
+            } else {
+              // Fallback: kisi bhi visible product card (img + price) par click karein
+              const clicked = await page.evaluate(() => {
+                const cards = [...document.querySelectorAll('a, div, article')].filter(el => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 120 && r.width < 450 && r.height > 150 && r.height < 600 && el.querySelector('img') && /₱|PHP/i.test(el.innerText);
+                });
+                if (cards.length) { cards[0].click(); return true; }
+                return false;
+              });
+              if (clicked) {
+                await page.waitForTimeout(3000);
+                prodOpened = page.url() !== SITE && page.url() !== SITE + '/';
+              }
+            }
+
+            if (prodOpened) {
+              await page.waitForTimeout(2000);
+              await checkHealth(page, 'Product-Page', false);
+              const cartBtn = page.locator('button:visible, a:visible').filter({ hasText: /add to cart|buy now|cart/i }).first();
               if (await cartBtn.count()) {
                 await cartBtn.click({ timeout: 5000 }).catch(() => {});
                 await page.waitForTimeout(2000);
-                summary.push(`Product & Cart Tested -> Opened: ${pUrl} | Cart Button Clicked: YES`);
+                summary.push(`Product & Cart -> Opened: ${page.url()} | Add to Cart Clicked: YES`);
               } else {
-                addBug('critical', `[Product-Page] Add to Cart / Buy button gayab hai: ${pUrl}`);
-                summary.push(`Product Tested -> Opened: ${pUrl} | Cart Button: MISSING`);
+                addBug('critical', `[Product-Page] Add to Cart / Buy Now button nahi mila: ${page.url()}`);
+                summary.push(`Product -> Opened: ${page.url()} | Cart Button: MISSING`);
               }
             } else {
-              summary.push('Product Test -> Price (₱) wala clickable product card nahi mila');
+              const sampleLinks = allLinks.filter(l => !l.includes('/category')).slice(0, 6).map(l => l.replace(SITE, ''));
+              summary.push(`Product -> Card/Link nahi mila (Site Links Sample: ${sampleLinks.join(', ') || 'None'})`);
             }
 
-            // 6. Login & Vendor Join Pages
-            for (const p of [{ path: '/login', name: 'Login-Page' }, { path: '/join-us', name: 'Vendor-Join' }]) {
-              await page.goto(`${SITE}${p.path}`, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-              await page.waitForTimeout(2000);
-              await checkPageHealth(page, p.name, true);
-              const inputs = await page.locator('input:visible').count();
-              const btns = await page.locator('button:visible').count();
-              if (inputs === 0 || btns === 0) addBug('critical', `[${p.name}] Form input ya button gayab hai (Inputs: ${inputs}, Buttons: ${btns})`);
-              summary.push(`${p.name} -> Inputs: ${inputs} | Buttons: ${btns}`);
-            }
-
-            await ctx.close();
+            await dCtx.close();
             await browser.close();
 
-            // Final Output
+            // Clean Report Print
             console.log('--- [WHAT WAS TESTED] ---');
             summary.forEach(s => console.log('* ' + s));
             console.log('');
@@ -193,7 +234,7 @@ jobs:
                 console.log('');
               }
               if (bugs.high.length) {
-                console.log('--- [HIGH - Functional / Routing / Image Bugs] ---');
+                console.log('--- [HIGH - Functional / Image / API Bugs] ---');
                 bugs.high.forEach((b, i) => console.log(`${i + 1}. ${b}`));
                 console.log('');
               }
@@ -206,4 +247,5 @@ jobs:
           })();
           EOF
           node qa.js
+
           
