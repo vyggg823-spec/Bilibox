@@ -1,0 +1,26 @@
+name: Bilibox Test
+on: [workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Website
+        run: |
+          npm init -y
+          npm i playwright
+          npx playwright install --with-deps chromium
+          node -e '
+            const { chromium } = require("playwright");
+            (async () => {
+              const browser = await chromium.launch();
+              const page = await browser.newPage();
+              const res = await page.goto("https://www.bilibox.ph", { waitUntil: "load", timeout: 60000 });
+              console.log("Status:", res.status());
+              console.log("Title:", await page.title());
+              const brokenImgs = await page.$$eval("img", imgs => imgs.filter(i => !i.complete || i.naturalWidth === 0).length);
+              console.log("Broken Images:", brokenImgs);
+              await browser.close();
+            })();
+          '
+          
